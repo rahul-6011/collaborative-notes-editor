@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Collaborative Notes</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        .notes-list { margin-bottom: 20px; }
+        .note-item { padding: 10px; border: 1px solid #ddd; margin: 5px 0; cursor: pointer; }
+        .note-item:hover { background-color: #f5f5f5; }
+        .editor { display: none; }
+        textarea { width: 100%; height: 300px; font-family: monospace; }
+        .status { margin: 10px 0; padding: 10px; background-color: #f0f0f0; }
+        .users { margin: 10px 0; }
+        button { padding: 10px 15px; margin: 5px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Collaborative Notes System</h1>
+        
+        <div class="notes-list" id="notesList">
+            <h2>Notes</h2>
+            <button onclick="createNote()">Create New Note</button>
+            <div id="notesContainer"></div>
+        </div>
+
+        <div class="editor" id="editor">
+            <h2 id="noteTitle"></h2>
+            <div class="status" id="status">Disconnected</div>
+            <div class="users" id="connectedUsers"></div>
+            <textarea id="noteContent" placeholder="Start typing..."></textarea>
+            <button onclick="saveNote()">Save</button>
+            <button onclick="closeEditor()">Close</button>
+        </div>
+    </div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+        const API_BASE = 'http://localhost:3000/api';
+        let socket = null;
+        let currentNote = null;
+        let isConnected = false;
+        let localVersion = 0;
+
+        // Initialize
+        loadNotes();
+
+        async function loadNotes() {
+            try {
+                const response = await fetch(`${API_BASE}/notes`);
+                const notes = await response.json();
+                displayNotes(notes);
+            } catch (error) {
+                console.error('Error loading notes:', error);
+            }
+        }
+
+        function displayNotes(notes) {
+            const container = document.getElementById('notesContainer');
+            container.innerHTML = notes.map(note => `
+                <div class="note-item" onclick="openNote('${note.id}')">
+                    <strong>${note.title}</strong>
+                    <br><small>Updated: ${new Date(note.updatedAt).toLocaleString()}</small>
+                </div>
+            `).join('');
+        }
+
+        async function createNote() {
+            const title = prompt('Enter note title:');
+            if (!title) return;
+
+            try {
+                const response = await fetch(`${API_BASE}/notes`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title })
+                });
+                const note = await response.json();
+                loadNotes();
+                openNote(note.id);
+            } catch (error) {
+                console.error('Error creating note:', error);
+            }
+        }
+
+        async function openNote(noteId) {
+            try {
+                const response = await fetch(`${API_BASE}/notes/${noteId}`);
+                currentNote = await response.json();
+                
+                document.getElementById('noteTitle').textContent = currentNote.title;
+                document.getElementById('noteContent').value = currentNote.content;
+                document.getElementById('notesList').style.display = 'none';
+                document.getElementById('editor').style.display = 'block';
+
+                connectToNote(noteId);
+            } catch (error) {
+                console.error('Error opening note:', error);
+            }
+        }
+
+        function connectToNote(noteId) {
+            if (socket) {
+                socket.disconnect();
+            }
+
+            socket = io('http://localhost:3000');
+            
+            socket.on('connect', () => {
+                isConnected = true;
+                updateStatus('Connected');
+                socket.emit('join-note', noteId);
+            });
+
+            socket.on('note-joined', (data) => {
+                localVersion = data.version;
+                document.getElementById('noteContent').value = data.content;
+                lastContent = data.content;
+                updateStatus(`Connected to note (v${data.version})`);
+            });
+
+            socket.on('operation-applied', (data) => {
+                // Always sync to server's authoritative content
+                const textarea = document.getElementById('noteContent');
+                isApplyingRemoteChange = true;
+                
+                textarea.value = data.content;
+                lastContent = data.content;
+                localVersion = data.version;
+                
+                if (data.senderId !== socket.id) {
+                    updateStatus(`Connected (v${data.version}) - Remote change`);
+                } else {
+                    updateStatus(`Connected (v${data.version}) - Own change confirmed`);
+                }
+                
+                setTimeout(() => {
+                    isApplyingRemoteChange = false;
+                }, 10);
+            });
+
+            socket.on('user-joined', (data) => {
+                updateStatus(`User ${data.userId} joined`);
+            });
+
+            socket.on('user-left', (data) => {
+                updateStatus(`User ${data.userId} left`);
+            });
+
+            socket.on('disconnect', () => {
+                isConnected = false;
+                updateStatus('Disconnected');
+            });
+
+            // Handle text changes
+            const textarea = document.getElementById('noteContent');
+            let lastContent = textarea.value;
+            let isApplyingRemoteChange = false;
+            
+            textarea.addEventListener('input', (e) => {
+                if (!isConnected || isApplyingRemoteChange) return;
+
+                const currentContent = textarea.value;
+                const operation = generateOperation(lastContent, currentContent);
+                
+                if (operation) {
+                    console.log('Sending operation:', operation);
+                    socket.emit('note-operation', {
+                        noteId: currentNote.id,
+                        operation: {
+                            ...operation,
+                            version: localVersion
+                        }
+                    });
+                    lastContent = currentContent;
+                }
+            });
+        }
+
+        function generateOperation(oldText, newText) {
+            // Find common prefix
+            let start = 0;
+            while (start < Math.min(oldText.length, newText.length) && oldText[start] === newText[start]) {
+                start++;
+            }
+
+            // Find common suffix
+            let oldEnd = oldText.length;
+            let newEnd = newText.length;
+            while (oldEnd > start && newEnd > start && oldText[oldEnd - 1] === newText[newEnd - 1]) {
+                oldEnd--;
+                newEnd--;
+            }
+
+            // Determine operation type
+            const deletedText = oldText.slice(start, oldEnd);
+            const insertedText = newText.slice(start, newEnd);
+
+            if (deletedText.length > 0 && insertedText.length > 0) {
+                // Replace operation (delete + insert)
+                return {
+                    type: 'replace',
+                    position: start,
+                    deleteLength: deletedText.length,
+                    content: insertedText
+                };
+            } else if (insertedText.length > 0) {
+                // Insert operation
+                return {
+                    type: 'insert',
+                    position: start,
+                    content: insertedText
+                };
+            } else if (deletedText.length > 0) {
+                // Delete operation
+                return {
+                    type: 'delete',
+                    position: start,
+                    content: deletedText
+                };
+            }
+            
+            return null;
+        }
+
+        function applyOperation(operation) {
+            const textarea = document.getElementById('noteContent');
+            isApplyingRemoteChange = true;
+            
+            console.log('Applying remote operation:', operation);
+            console.log('Current content before:', textarea.value);
+            
+            let content = textarea.value;
+            
+            if (operation.type === 'insert') {
+                content = content.slice(0, operation.position) + 
+                         operation.content + 
+                         content.slice(operation.position);
+            } else if (operation.type === 'delete') {
+                content = content.slice(0, operation.position) + 
+                         content.slice(operation.position + operation.content.length);
+            } else if (operation.type === 'replace') {
+                content = content.slice(0, operation.position) + 
+                         operation.content + 
+                         content.slice(operation.position + operation.deleteLength);
+            }
+            
+            textarea.value = content;
+            lastContent = content;
+            
+            console.log('Content after operation:', content);
+            
+            setTimeout(() => {
+                isApplyingRemoteChange = false;
+            }, 10);
+        }
+
+        function updateStatus(message) {
+            document.getElementById('status').textContent = message;
+        }
+
+        function saveNote() {
+            updateStatus('Note auto-saved via WebSocket');
+        }
+
+        function closeEditor() {
+            if (socket) {
+                socket.emit('leave-note', currentNote.id);
+                socket.disconnect();
+            }
+            document.getElementById('editor').style.display = 'none';
+            document.getElementById('notesList').style.display = 'block';
+            loadNotes();
+        }
+    </script>
+</body>
+</html>
